@@ -11,7 +11,7 @@ int main(int argc, char** argv) {
     QApplication app(argc, argv);
     QApplication::setApplicationName(QStringLiteral("FolderScanner"));
     QApplication::setOrganizationName(QStringLiteral("FolderScanner"));
-    QApplication::setApplicationVersion(QStringLiteral("1.0.4"));
+    QApplication::setApplicationVersion(QStringLiteral("1.1.0"));
 
     bool no_elevate = false;
     QString initial_path;

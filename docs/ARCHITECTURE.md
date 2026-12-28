@@ -62,12 +62,14 @@ fs_task_start ──校验根目录──► 协调线程 coordinatorMain
 2. **进度批量发布（每 32 文件或目录结束）**：工作线程在 `WorkerResults` 中累计 `pending_*` 与最近文件的 arena 偏移；`flushWorkerProgress` 才加一次分片锁并复制最近路径。原因：此前每个文件都要锁 `WorkerProgress`、拷贝 `wstring`、读取时钟，是 16k 文件级负载的固定开销；改为批处理后，路径仅在 flush 时从 arena 拷贝，且 `last_file_tick` 只在 flush 时取时钟。若取消发生，`workerMain` 在目录返回后仍 flush，保证汇总计数完整。
 3. **结果零拷贝分桶**：取消原先的“把各线程 arena/records 全量复制到任务级 arena”步骤。未排序时，结果就保留在各线程桶里，`fileAt(index)` 顺序定位桶；`FS_FLAG_SORT_RESULTS` 仅额外生成 `SortedRef{bucket,index}`（8 字节/文件）并排序引用，不复制路径。收益：扫描结束不再出现“最终结果 + 所有源桶”约 2 倍峰值，同时省去合并拷贝耗时（16k 文件基准排序路径约降 22%）。借用路径指针在任务销毁前保持有效，桶在任务生命周期内不移动。
 4. **可复用枚举模式缓冲**：`WorkerResults::find_pattern` 在目录之间复用 `std::wstring` 容量，避免每个目录重新分配 `path\*`。
-5. **默认不排序**：`FS_FLAG_SORT_RESULTS` 才排序；UI 把排序交给 `QSortFilterProxyModel`，避免核心关键路径 O(N log N)（`CompareStringOrdinal` 比较器）。
+5. **默认不排序**：`FS_FLAG_SORT_RESULTS` 才排序；UI 把排序交给异步代理模型，避免核心关键路径 O(N log N)（`CompareStringOrdinal` 比较器）。
 6. **自动线程数 `clamp(hw, 2, 4)`**：宽树负载 2 线程最优；更多线程在大量小目录或系统目录上因 NTFS 元数据锁/过滤驱动反而变慢。调用方可用 `thread_count` 显式覆盖。
 7. **进度轮询小缓冲 & 单趟聚合**：`Scanner::progress()` 先用 512 字符栈缓冲调用 C ABI，超长路径才分配堆内存；`collectProgress()` 在一趟加锁遍历中同时完成计数聚合与最近文件拷贝，避免对最新分片二次加锁。
 8. **界面直接加载结果**：新增 `Scanner::fileInfoAt()`，`FileTableModel::setEntriesFromScanner()` 直接从 DLL 借用 `FS_FileInfo` 指针生成行，省掉 `std::vector<FileEntry>` 与全部 `wstring` 路径副本；导入后立即销毁任务释放核心桶。
 9. **DLL 独立运行时**：CMake 对 MinGW 的 `FolderScanner` 目标使用 `-static -static-libgcc -static-libstdc++`，导入表只保留 `KERNEL32.dll`、`msvcrt.dll`；宿主程序无需额外 MinGW 运行库，Qt UI 自身仍由 `windeployqt` 打包运行时。
-10. **交互侧优化**：筛选防抖 120ms、CSV 256KB 分块写入、列宽拖拽、无 tooltip、控制台按结果懒重建（默认收起不承担逐文件日志存储）。
+10. **交互侧优化**：筛选防抖 120ms、CSV 256KB 分块写入、列宽拖拽、无 tooltip、控制台按页按需渲染（默认收起不承担逐文件日志存储）。
+11. **目录批量入队（v1.1.0）**：工作线程在枚举目录时把子目录先攒进本地 `child_batch`，达到 64 个或目录结束时一次性加锁写入 `pending_dirs_`（单条 `notify_one`，多条 `notify_all`）；队列任务只保存扩展路径，扫描时用 `PathUtils::toDisplayPath` 还原展示路径，较原先双路径存储减少约一半队列字符串内存。`active_dirs_` 仍在该批入队之后才减一，完成判定条件不变；取消时丢弃未入队批次。
+12. **结果桶预分配**：任务启动时为每个工作线程的 `records` 与 `arena` 预留小容量（1024 条 / 64KB），降低大目录扫描前几次扩容拷贝；空目录场景的固定内存开销可忽略。
 
 ### 3.5 告警与无权限目录
 
@@ -78,11 +80,11 @@ fs_task_start ──校验根目录──► 协调线程 coordinatorMain
 ### 3.6 Qt 界面结构
 
 - **模型层**：`FileTableModel` 每行只保存一条 `QString fullPath`、分隔符位置、大小/时间/属性与数值 `modifiedMs`；`fileName` 与 `directory` 通过 `QStringView` 从完整路径按视图派生，大小/时间文本即时格式化（`UiFormat`）。扫描完成时调用 `setEntriesFromScanner()` 直接借用 DLL 结果的 `FS_FileInfo` 指针构造行（`Scanner::fileInfoAt`），不再先构造 `std::vector<FileEntry>` 复制全部 `wstring` 路径。`matches()` 直接搜索完整路径与格式化文本，`rowLessThan()` 用 `QStringView::compare` 比较并在同值时按完整路径与源行号稳定排序，排序/筛选不逐行分配临时 `QString`。筛选输入框使用 120ms 单次定时器防抖，避免每次按键全量过滤；导出 CSV 以 256 KB `QByteArray` 分块写入 `QSaveFile`，减少逐行小写入。
-- **过滤/排序**：`FileFilterProxyModel` 使用 `SortRole` 做数值大小/时间比较，字符串大小写不敏感；`setDynamicSortFilter(true)` 保持筛选后排序一致。
+- **过滤/排序**：`FileFilterProxyModel` 是继承 `QAbstractProxyModel` 的自定义代理，不再依赖 `QSortFilterProxyModel` 的同步排序。源模型提供轻量行快照（路径、分隔符、大小、修改时间）；行数不超过 `kAsyncThreshold=4096` 时在 UI 线程同步计算，超过时交给 `QThreadPool` 后台执行过滤与 `std::stable_sort`，主线程只应用可见行索引与反向映射。每次查询递增代次并取消上一任务，旧任务完成后的结果按代次丢弃，界面在整理期间显示“正在整理 N 个文件…”。比较规则统一在 `FileTableModel::queryRowMatches/queryRowLessThan`，与源模型行顺序、同值按完整路径和行号兜底保持一致。
 - **表头与单元格**：`FileTableHeaderView::paintSection` 自绘列头：固定高度、悬停底色、底边线、列间细竖线、紧跟文字右侧的上下双三角排序箭头（当前方向高亮）；`FileItemDelegate` 在每列右缘补细竖线。四列全部为 `QHeaderView::Interactive`，可拖拽列边界调整宽度；默认列宽之和大于视口，显示横向滚动条（`ScrollPerPixel`）。`setSortIndicatorShown(false)` 只隐藏 Qt 自带指示器，不影响 `setSortingEnabled(true)` 的点击排序（由 `ui_model` 测试用 `QTest::mouseClick` 验证升序/降序与指示方向，并用鼠标按下-移动-释放验证列宽拖拽）。
 - **无悬停提示 & 防抖动**：模型不返回 `Qt::ToolTipRole`，代码中不调用 `setToolTip`，鼠标停留不会出现延迟信息框。当前文件卡片右上角的“展开过程”按钮与大小徽章各设固定宽度（96 / 92 逻辑像素），路径文本变化时按钮位置不来回跳动。
 - **局部重绘**：`prepareScanUi` 在开始扫描时保留旧结果表和已有统计，只更新状态 pill、当前文件、进度条等局部控件；文本更新封装为 `setTextIfChanged`，样式状态变化才 `unpolish/polish`。原因：此前 `setEnabled`/重置模型联动导致整窗闪烁。
-- **过程控制台**：默认收起（`process_console_->setVisible(false)`，按钮“展开过程 ▾”）。扫描进行中展开时启用 DLL 的 `on_file` 回调，工作线程写线程安全环形缓冲（上限 2048，溢出计数省略），`QTimer` 每 80ms 批量追加至多 120 行。扫描结束（完成、取消或失败）时不再依赖实时回调：若控制台已展开则立即重建；若默认收起则把结果保留在模型，等用户首次展开时调用 `rebuildConsoleFromResults()`，按结果顺序重建完整文件行（最多 30000 条，超出显示“其余 N 条见扫描结果表”），再追加跳过项明细与权限说明，因此“不展开跑完后展开”内容完整（2032 文件演示目录显示全部 2032 行；System32 显示 21011 文件行 + 19 条跳过 + 汇总）。构建日志时一次性写入 `QPlainTextEdit`，最多保留 30700 个块。页脚不显示跳过计数，始终回到 `FolderScanner v1.0`（除非导出/失败提示）。
+- **过程控制台**：默认收起（`process_console_->setVisible(false)`，按钮“展开过程 ▾”）。扫描进行中展开时启用 DLL 的 `on_file` 回调，工作线程写线程安全环形缓冲（上限 2048，溢出计数省略），`QTimer` 每 80ms 批量取出；实时日志存为轻量 `LiveConsoleRecord`（行号、大小、路径/文本），上限 30000 条，超出时淘汰队首并显示省略前缀。扫描结束后（完成、取消或失败）切换为最终模式：不预先生成数万条字符串，`consoleTotalLines()` 按结果表行数、超出提示、空行与跳过项计算总行数，`renderConsolePage()` 每次只格式化当前页 120 行写入 `QPlainTextEdit`；初始化与扫描结束时跳到末页，末页包含跳过项明细与权限汇总。控制台下方页码条提供上一页/下一页与“第 x / y 页 · 共 N 条”显示，按钮固定宽度避免抖动；收起时页码条隐藏。因此“不展开跑完后展开”内容完整，但任意时刻 `QPlainTextEdit` 中最多只有一页文本，翻页按需读取。
 - **生命周期与代次**：`scan_generation_` 随每次扫描递增；进度/完成信号携带代次，旧任务已排队但晚到的信号被丢弃，避免快速重启时旧结果覆盖新界面。任务完成并取走 `files()` 后立即 `scanner_.reset()`，释放 DLL 侧结果桶与告警内存，只保留界面模型所需的字段。
 - **标题栏**：`DwmSetWindowAttribute` 设置标题栏背景 `#F3F5F9`、深色文字、浅色边框与圆角；不再额外放置右上角技术标签。
 
@@ -90,7 +92,7 @@ fs_task_start ──校验根目录──► 协调线程 coordinatorMain
 
 ```text
 ScanTask
-├─ pending_dirs_        deque<DirectoryJob>：目录数 × (extended + display)
+├─ pending_dirs_        deque<DirectoryJob>：目录数 × extended（展示路径扫描时还原）
 ├─ worker_results_[N]   每线程：arena(wchar_t[]) + records(32B) + 一个复用 pattern
 ├─ worker_progress_[N]  每线程分片（64B 对齐）：计数 + 最近文件路径 + 时钟
 ├─ warnings_            ≤200 条文本
@@ -112,6 +114,6 @@ ScanTask
 2. **进度上报改为事件驱动**：当前线程每 33ms 轮询一次；文件很少时也会多等一个周期。可改为工作线程完成时 `notify`，同时保留节流，进一步降低尾延迟。
 3. **超大目录队列控制**：`pending_dirs_` 无上限；百万级子目录的宽树可考虑有界队列 + 工作线程直接深度优先，减少排队内存与锁操作。
 4. **取消粒度**：枚举巨型目录（单目录几十万文件）时仅按条目检查；可在 `FindNextFileW` 批内增加时间片检查，进一步缩短取消延迟。
-5. **超大数据模型**：单路径模型已去掉重复字符串与排序临时分配；百万行仍可进一步改为分页/按需取数，筛选加防抖。
+5. **超大数据模型**：UI 排序/筛选已异步化，控制台已分页；百万行结果表本身仍可进一步改为虚拟滚动或分页取数。
 6. **UAC 场景自动化**：UAC 安全桌面无法在普通自动化会话中点选，可增加基于模拟启动器的单元测试覆盖参数透传与失败回退。
 7. **应用图标**：窗口/标题栏图标由代码绘制，尚未写入 `.rc` 资源作为 exe 文件图标，可用 `windres` 补上。

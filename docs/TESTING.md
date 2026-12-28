@@ -14,13 +14,13 @@ build-qt\bin\FolderScannerUiTests.exe
 最近一次执行结果（Release，Windows 11 25H2，x64）：
 
 ```text
-1/3 Test #1: black_box ........................   Passed    1.64 sec
-2/3 Test #2: white_box ........................   Passed    0.02 sec
-3/3 Test #3: ui_model .........................   Passed    0.47 sec
+1/3 Test #1: black_box ........................   Passed    3.16 sec
+2/3 Test #2: white_box ........................   Passed    0.28 sec
+3/3 Test #3: ui_model .........................   Passed    0.65 sec
 100% tests passed, 0 tests failed out of 3
 ```
 
-共 26 个用例：黑盒 14、白盒 7、UI 模型 5。测试框架为工程内轻量 `TestHarness.h`（宏断言 + 用例注册），不引入 GoogleTest 等第三方库。
+共 28 个用例：黑盒 14、白盒 8、UI 模型 6。测试框架为工程内轻量 `TestHarness.h`（宏断言 + 用例注册），不引入 GoogleTest 等第三方库。
 
 ## 2. 黑盒测试（`tests/scanner_tests.cpp`，链接 `FolderScanner.dll`）
 
@@ -52,13 +52,15 @@ build-qt\bin\FolderScannerUiTests.exe
 | `task_configuration_clamps_values` | 自动线程数 `[2,4]`；显式线程上限 64、下限 1；默认进度间隔 33 ms；告警明细上限 200 |
 | `task_state_machine_direct` | 直接构造 `ScanTask`：IDLE 下 `wait` 非法；失败路径同步终态；重复 `start`/`set_callbacks` 非法；未就绪时 `fileAt` 返回 `FS_ERR_NOT_READY` |
 | `task_direct_scan_and_accessors` | 直接扫描单文件；进度、最近文件与大小、`fileAt` 边界、告警越界 |
+| `task_batches_wide_directory_queue` | 构造 81 个子目录（跨过 64 个一批的阈值，多线程扫描），验证文件数、含根目录的目录数、无告警且队列排空无死锁 |
 
 ## 4. UI 模型与工具测试（`tests/ui_tests.cpp`，链接 Qt6::Widgets + Qt6::Test）
 
 | 用例 | 验证点 |
 | --- | --- |
-| `header_click_sorts_and_updates_indicator` | 用 `QTest::mouseClick` 点击自绘表头“大小”列：`QSortFilterProxyModel` 切换升序/降序、行顺序变化、`sortIndicatorSection/Order` 同步更新；默认列宽下 `horizontalScrollBar()->maximum() > 0`；鼠标按下-移动-释放列边界后列宽增大 |
+| `header_click_sorts_and_updates_indicator` | 用 `QTest::mouseClick` 点击自绘表头“大小”列：代理模型切换升序/降序、行顺序变化、`sortIndicatorSection/Order` 同步更新；默认列宽下 `horizontalScrollBar()->maximum() > 0`；鼠标按下-移动-释放列边界后列宽增大 |
 | `filter_and_sort_roles` | 过滤大小写不敏感、匹配完整路径；清空过滤；按大小数值排序输出格式化文本；同名同大小记录按完整路径稳定排序；模型不返回 `ToolTipRole` |
+| `large_dataset_sort_and_filter_async` | 4196 行（超过 4096 异步阈值）：源模型重置后异步整理完成；降序排序首行为最大文件且 `isBusy()` 可观测；筛选 `file_3000.txt` 只剩 1 行，`mapToSource/mapFromSource` 往返正确；连续两次筛选会取消旧任务，最终只保留最新结果 |
 | `elevation_helpers_are_safe` | `quoteArgument` 处理普通路径、空格与根目录结尾反斜杠；`isProcessElevated` 稳定返回布尔值 |
 | `csv_fields_are_neutralized` | CSV 公式注入防护（`=`、`+` 前缀加单引号）；引号/逗号转义；普通中文文件名不变 |
 | `model_loads_directly_from_scanner` | 扫描真实临时目录后调用 `setEntriesFromScanner()` 直接借用结果指针加载模型；行数、路径与大小总和正确（不经过中间 `FileEntry` 向量） |
@@ -73,8 +75,9 @@ build-qt\bin\FolderScannerUiTests.exe
 | 扫描中 | 单按钮切换为“停止扫描”（红色描边）、实时统计/当前文件/当前大小、空状态提示“正在扫描”；页脚不显示跳过计数；展开按钮与大小徽章固定宽度（示例目录 `C:\Windows\System32`） | `ui_scanning.png` |
 | 取消 | 单按钮恢复“开始扫描”、琥珀色状态与进度、保留已扫描部分结果；表格带横向滚动条（示例目录 `C:\Windows\WinSxS`） | `ui_cancelled.png` |
 | 完成 | 中性演示树 `C:\ProgramData\FolderScannerDemo`：640 文件 / 65 目录 / 151 MB / 0.01 s；表格按名称稳定排序；所有列头双箭头在文字右侧；列间及表体细竖线；四列可拖拽调整宽度；横向滚动条可见；无 tooltip | `ui_completed.png` |
-| 展开过程控制台（折叠后展开） | 默认收起完成扫描后再展开：演示树 `C:\ProgramData\FolderScannerDemo` 与 `C:\Windows\System32` 都可重建完整文件行、跳过明细与权限汇总；截图示例为 `--no-elevate` 扫描 `C:\Windows\System32\LogFiles`（含 2 条拒绝访问与汇总） | `ui_process_console.png` |
-| 折叠扫描后展开完整性修复 | UIA 读取控制台 `ValuePattern`：演示目录（2,032 文件）2,032 行完整；System32 21,032 行完整且尾部包含跳过明细与汇总；超过 30,000 行时显示“其余 N 条见扫描结果表” | 自动化脚本验证 |
+| 展开过程控制台（分页按需渲染） | 默认收起完成扫描后再展开：演示树 `C:\ProgramData\FolderScannerDemo` 640 个文件分为 6 页，每页 120 行；末页 40 行（601–640）并显示页码“第 6 / 6 页 · 共 640 条”；点“上一页”切到第 5 页（481–600，120 行），页码与按钮状态同步更新；跳过项明细与权限汇总位于末页 | `ui_process_console.png` |
+| 折叠扫描后展开完整性 | UIA 读取控制台 `ValuePattern`（当前页）：演示目录 640 行分布在 6 页且内容连续无缺行；`C:\Windows\System32\LogFiles` 折叠跑完展开为 1 页，含 8 个文件行、2 条拒绝访问与汇总；超过 30000 个文件时末页显示“其余 N 条见扫描结果表” | 自动化脚本验证 |
+| 大结果集异步排序/筛选 | `--no-elevate C:\Windows\System32` 扫描 21,014 个文件，结果整理完成后切到“共 21,014 个文件”；筛选框输入 `kernel32` 后显示“显示 9 / 共 21,014 个文件”，界面主线程不阻塞；`ui_model` 用 4196 行验证异步取消与最终一致性 | 自动化脚本 + `ui_model` |
 | 表格拖拽与横向滑条 | 列宽边界拖拽改变列宽；列宽总和超出视口时横向滚动条出现并可按像素滚动 | `ui_model` 自动化 + `ui_completed.png` |
 | 取消悬停提示 | 移除全部 `setToolTip` 调用与模型 `ToolTipRole`，鼠标停留不再弹出延迟信息框 | 代码检查 + `ui_model` 断言 |
 | 重扫保留旧表 | 开始扫描时只更新状态控件，不清空旧结果表、不整窗重绘（代码路径 `prepareScanUi` + 局部控件更新） | 扫描中重复操作手工核对 |
@@ -83,7 +86,7 @@ build-qt\bin\FolderScannerUiTests.exe
 
 ## 6. 性能回归
 
-`FolderScannerBench` 输出中位数、最小值、吞吐、峰值工作集与私有提交；本次 16k 文件 / 32 目录 2 线程中位数 12.9 ms（优化前 15.4 ms），排序路径 1 线程 24.9 ms（优化前 32.0 ms）。完整数据与复现命令见 `docs/PERFORMANCE.md`。
+`FolderScannerBench` 输出中位数、最小值、吞吐、峰值工作集与私有提交；v1.1.0 同机同轮对比 16k 文件 / 32 目录：1/2/4 线程中位数 34.50/22.65/20.05 ms → 23.00/20.72/18.81 ms，10k 文件 / 1000 目录 1 线程 440.15 ms → 392.78 ms，排序路径基本持平（24–29 ms）。完整数据、复现命令与波动说明见 `docs/PERFORMANCE.md`。
 
 ## 7. 已知边界与未覆盖项
 

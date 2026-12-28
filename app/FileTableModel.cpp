@@ -2,9 +2,18 @@
 
 #include "UiFormat.h"
 
+#include <QCoreApplication>
+#include <QElapsedTimer>
+#include <QEventLoop>
+#include <QMetaObject>
 #include <QPainter>
 #include <QPen>
+#include <QPointer>
+#include <QRunnable>
+#include <QThread>
+#include <QThreadPool>
 
+#include <functional>
 #include <utility>
 
 namespace {
@@ -17,6 +26,31 @@ int compareText(QStringView left, QStringView right) {
     return left.compare(right, Qt::CaseSensitive);
 }
 
+QStringView fileNameView(const FileTableModel::QueryRow& row) {
+    const QStringView path(row.fullPath);
+    return row.separator >= 0 ? path.mid(row.separator + 1) : path;
+}
+
+QStringView directoryView(const FileTableModel::QueryRow& row) {
+    if (row.separator < 0) {
+        return {};
+    }
+    return QStringView(row.fullPath).left(row.separator);
+}
+
+class FunctionRunnable final : public QRunnable {
+public:
+    explicit FunctionRunnable(std::function<void()> function)
+        : function_(std::move(function)) {}
+
+    void run() override {
+        function_();
+    }
+
+private:
+    std::function<void()> function_;
+};
+
 }  // namespace
 
 FileTableModel::FileTableModel(QObject* parent) : QAbstractTableModel(parent) {}
@@ -27,18 +61,6 @@ int FileTableModel::rowCount(const QModelIndex& parent) const {
 
 int FileTableModel::columnCount(const QModelIndex& parent) const {
     return parent.isValid() ? 0 : ColumnCount;
-}
-
-QStringView FileTableModel::fileNameView(const Row& row) const {
-    const QStringView path(row.fullPath);
-    return row.separator >= 0 ? path.mid(row.separator + 1) : path;
-}
-
-QStringView FileTableModel::directoryView(const Row& row) const {
-    if (row.separator < 0) {
-        return {};
-    }
-    return QStringView(row.fullPath).left(row.separator);
 }
 
 QString FileTableModel::directoryText(const Row& row) const {
@@ -114,20 +136,20 @@ QVariant FileTableModel::headerData(int section, Qt::Orientation orientation, in
     return {};
 }
 
-void FileTableModel::appendRow(const QString& fullPath,
+void FileTableModel::appendRow(const QString& full_path,
                                uint64_t size,
-                               uint64_t lastWriteTime,
+                               uint64_t last_write_time,
                                uint32_t attributes) {
     Row row;
-    row.fullPath = fullPath;
+    row.fullPath = full_path;
     row.separator = row.fullPath.lastIndexOf(QLatin1Char('\\'));
     if (row.separator < 0) {
         row.separator = row.fullPath.lastIndexOf(QLatin1Char('/'));
     }
     row.size = size;
-    row.lastWriteTime = lastWriteTime;
+    row.lastWriteTime = last_write_time;
     row.attributes = attributes;
-    row.modifiedMs = UiFormat::fileTimeToUnixMs(lastWriteTime);
+    row.modifiedMs = UiFormat::fileTimeToUnixMs(last_write_time);
     rows_.push_back(std::move(row));
 }
 
@@ -174,27 +196,32 @@ int FileTableModel::totalCount() const noexcept {
     return static_cast<int>(rows_.size());
 }
 
-bool FileTableModel::matches(int row, const QString& needle) const {
-    // 路径已包含文件名和目录，直接搜 fullPath。
-    if (row < 0 || row >= static_cast<int>(rows_.size()) || needle.isEmpty()) {
-        return true;
+std::vector<FileTableModel::QueryRow> FileTableModel::snapshotQueryRows() const {
+    std::vector<QueryRow> snapshot;
+    snapshot.reserve(rows_.size());
+    for (const Row& row : rows_) {
+        snapshot.push_back(static_cast<const QueryRow&>(row));
     }
-    const Row& entry = rows_[static_cast<size_t>(row)];
-    if (entry.fullPath.contains(needle, Qt::CaseInsensitive)) {
-        return true;
-    }
-    return UiFormat::bytes(entry.size).contains(needle, Qt::CaseInsensitive) ||
-           UiFormat::dateTime(entry.lastWriteTime).contains(needle, Qt::CaseInsensitive);
+    return snapshot;
 }
 
-bool FileTableModel::rowLessThan(int left, int right, int column) const {
-    if (left < 0 || right < 0 || left >= static_cast<int>(rows_.size()) ||
-        right >= static_cast<int>(rows_.size())) {
-        return left < right;
+bool FileTableModel::queryRowMatches(const QueryRow& row, const QString& needle) {
+    // 路径已包含文件名和目录，直接搜 fullPath。
+    if (needle.isEmpty()) {
+        return true;
     }
-    const Row& a = rows_[static_cast<size_t>(left)];
-    const Row& b = rows_[static_cast<size_t>(right)];
+    if (row.fullPath.contains(needle, Qt::CaseInsensitive)) {
+        return true;
+    }
+    return UiFormat::bytes(row.size).contains(needle, Qt::CaseInsensitive) ||
+           UiFormat::dateTime(row.lastWriteTime).contains(needle, Qt::CaseInsensitive);
+}
 
+bool FileTableModel::queryRowLessThan(const QueryRow& a,
+                                      int left_row,
+                                      const QueryRow& b,
+                                      int right_row,
+                                      int column) {
     int compared = 0;
     switch (column) {
     case SizeColumn:
@@ -220,7 +247,7 @@ bool FileTableModel::rowLessThan(int left, int right, int column) const {
         }
         break;
     default:
-        return left < right;
+        return left_row < right_row;
     }
 
     /* 所有键相等时按完整路径和行号兜底，
@@ -229,7 +256,23 @@ bool FileTableModel::rowLessThan(int left, int right, int column) const {
     if (compared != 0) {
         return compared < 0;
     }
-    return left < right;
+    return left_row < right_row;
+}
+
+bool FileTableModel::matches(int row, const QString& needle) const {
+    if (row < 0 || row >= static_cast<int>(rows_.size()) || needle.isEmpty()) {
+        return true;
+    }
+    return queryRowMatches(rows_[static_cast<size_t>(row)], needle);
+}
+
+bool FileTableModel::rowLessThan(int left, int right, int column) const {
+    if (left < 0 || right < 0 || left >= static_cast<int>(rows_.size()) ||
+        right >= static_cast<int>(rows_.size())) {
+        return left < right;
+    }
+    return queryRowLessThan(rows_[static_cast<size_t>(left)], left,
+                            rows_[static_cast<size_t>(right)], right, column);
 }
 
 QString FileTableModel::pathAt(int row) const {
@@ -276,10 +319,40 @@ void FileItemDelegate::paint(QPainter* painter,
     painter->restore();
 }
 
-FileFilterProxyModel::FileFilterProxyModel(QObject* parent) : QSortFilterProxyModel(parent) {
-    setDynamicSortFilter(true);
-    setSortRole(FileTableModel::SortRole);
-    setSortCaseSensitivity(Qt::CaseInsensitive);
+FileFilterProxyModel::FileFilterProxyModel(QObject* parent) : QAbstractProxyModel(parent) {}
+
+FileFilterProxyModel::~FileFilterProxyModel() {
+    cancelPending();
+}
+
+void FileFilterProxyModel::cancelPending() {
+    if (pending_state_) {
+        pending_state_->cancelled.store(true, std::memory_order_release);
+        pending_state_.reset();
+    }
+}
+
+void FileFilterProxyModel::setSourceModel(QAbstractItemModel* source_model) {
+    if (source_reset_connection_) {
+        disconnect(source_reset_connection_);
+        source_reset_connection_ = {};
+    }
+    cancelPending();
+    QAbstractProxyModel::setSourceModel(source_model);
+    if (source_model != nullptr) {
+        source_reset_connection_ = connect(source_model, &QAbstractItemModel::modelReset,
+                                           this, &FileFilterProxyModel::onSourceReset);
+    }
+    onSourceReset();
+}
+
+void FileFilterProxyModel::onSourceReset() {
+    cancelPending();
+    beginResetModel();
+    visibleRows_.clear();
+    sourceToProxy_.clear();
+    endResetModel();
+    scheduleRebuild();
 }
 
 void FileFilterProxyModel::setFilterText(const QString& text) {
@@ -288,50 +361,223 @@ void FileFilterProxyModel::setFilterText(const QString& text) {
         return;
     }
     filterText_ = trimmed;
-    invalidateFilter();
+    scheduleRebuild();
 }
 
-bool FileFilterProxyModel::filterAcceptsRow(int source_row, const QModelIndex& source_parent) const {
-    if (filterText_.isEmpty()) {
-        return true;
+void FileFilterProxyModel::sort(int column, Qt::SortOrder order) {
+    if (column < 0) {
+        return;
     }
-    const QAbstractItemModel* model = sourceModel();
-    if (model == nullptr) {
-        return true;
+    if (sortColumn_ == column && sortOrder_ == order) {
+        return;
     }
-    if (const auto* table_model = qobject_cast<const FileTableModel*>(model)) {
-        return table_model->matches(source_row, filterText_);
+    sortColumn_ = column;
+    sortOrder_ = order;
+    scheduleRebuild();
+}
+
+std::shared_ptr<FileFilterProxyModel::RebuildResult> FileFilterProxyModel::computeRows(
+    const std::shared_ptr<const std::vector<FileTableModel::QueryRow>>& rows,
+    const QString& filter,
+    int sort_column,
+    Qt::SortOrder order,
+    const std::shared_ptr<JobState>& state,
+    quint64 generation) {
+    auto result = std::make_shared<RebuildResult>();
+    result->generation = generation;
+    const int row_count = static_cast<int>(rows->size());
+    result->sourceToProxy.assign(static_cast<size_t>(row_count), -1);
+    if (!filter.isEmpty()) {
+        result->visibleRows.reserve(static_cast<size_t>(row_count / 4));
+    } else {
+        result->visibleRows.reserve(static_cast<size_t>(row_count));
     }
-    const QModelIndex parent = source_parent;
-    for (int column = 0; column < FileTableModel::ColumnCount; ++column) {
-        const QString text = model->index(source_row, column, parent).data(Qt::DisplayRole).toString();
-        if (text.contains(filterText_, Qt::CaseInsensitive)) {
-            return true;
+
+    for (int row = 0; row < row_count; ++row) {
+        if ((row & 1023) == 0 && state->cancelled.load(std::memory_order_relaxed)) {
+            return {};
+        }
+        const FileTableModel::QueryRow& query_row = (*rows)[static_cast<size_t>(row)];
+        if (filter.isEmpty() || FileTableModel::queryRowMatches(query_row, filter)) {
+            result->visibleRows.push_back(row);
         }
     }
-    return false;
+    if (state->cancelled.load(std::memory_order_relaxed)) {
+        return {};
+    }
+
+    if (sort_column >= 0) {
+        std::stable_sort(result->visibleRows.begin(), result->visibleRows.end(),
+                         [rows, sort_column, order](int left, int right) {
+                             if (order == Qt::AscendingOrder) {
+                                 return FileTableModel::queryRowLessThan(
+                                     (*rows)[static_cast<size_t>(left)], left,
+                                     (*rows)[static_cast<size_t>(right)], right, sort_column);
+                             }
+                             return FileTableModel::queryRowLessThan(
+                                 (*rows)[static_cast<size_t>(right)], right,
+                                 (*rows)[static_cast<size_t>(left)], left, sort_column);
+                         });
+    }
+    if (state->cancelled.load(std::memory_order_relaxed)) {
+        return {};
+    }
+
+    for (size_t position = 0; position < result->visibleRows.size(); ++position) {
+        result->sourceToProxy[static_cast<size_t>(result->visibleRows[position])] =
+            static_cast<int>(position);
+    }
+    return result;
 }
 
-bool FileFilterProxyModel::lessThan(const QModelIndex& left, const QModelIndex& right) const {
-    if (left.column() != right.column()) {
-        return left.column() < right.column();
+void FileFilterProxyModel::scheduleRebuild() {
+    cancelPending();
+    const quint64 generation = ++generation_;
+    auto state = std::make_shared<JobState>();
+    pending_state_ = state;
+
+    const auto* model = qobject_cast<const FileTableModel*>(sourceModel());
+    if (model == nullptr) {
+        auto result = std::make_shared<RebuildResult>();
+        result->generation = generation;
+        applyResult(std::move(result));
+        return;
     }
-    if (const auto* table_model = qobject_cast<const FileTableModel*>(sourceModel())) {
-        return table_model->rowLessThan(left.row(), right.row(), left.column());
+
+    auto rows = std::make_shared<const std::vector<FileTableModel::QueryRow>>(
+        model->snapshotQueryRows());
+    const QString filter = filterText_;
+    const int sort_column = sortColumn_;
+    const Qt::SortOrder order = sortOrder_;
+
+    if (static_cast<int>(rows->size()) <= kAsyncThreshold) {
+        auto result = computeRows(rows, filter, sort_column, order, state, generation);
+        if (result) {
+            applyResult(std::move(result));
+        }
+        return;
     }
-    if (left.column() == FileTableModel::SizeColumn) {
-        return left.data(FileTableModel::SortRole).toULongLong() <
-               right.data(FileTableModel::SortRole).toULongLong();
+
+    busy_ = true;
+    emit rebuildStarted();
+    QPointer<FileFilterProxyModel> self(this);
+    auto task = [self, rows, filter, sort_column, order, state, generation]() {
+        if (state->cancelled.load(std::memory_order_relaxed)) {
+            return;
+        }
+        auto result = computeRows(rows, filter, sort_column, order, state, generation);
+        if (!result || state->cancelled.load(std::memory_order_relaxed)) {
+            return;
+        }
+        QObject* application = QCoreApplication::instance();
+        if (application == nullptr) {
+            return;
+        }
+        QMetaObject::invokeMethod(
+            application,
+            [self, result, state]() {
+                if (self.isNull() || state->cancelled.load(std::memory_order_relaxed)) {
+                    return;
+                }
+                self->applyResult(result);
+            },
+            Qt::QueuedConnection);
+    };
+    QThreadPool::globalInstance()->start(new FunctionRunnable(std::move(task)));
+}
+
+void FileFilterProxyModel::applyResult(std::shared_ptr<RebuildResult> result) {
+    if (!result || result->generation != generation_) {
+        return;
     }
-    if (left.column() == FileTableModel::ModifiedColumn) {
-        return left.data(FileTableModel::SortRole).toLongLong() <
-               right.data(FileTableModel::SortRole).toLongLong();
+    pending_state_.reset();
+    busy_ = false;
+    beginResetModel();
+    visibleRows_ = std::move(result->visibleRows);
+    sourceToProxy_ = std::move(result->sourceToProxy);
+    endResetModel();
+    emit rebuildFinished();
+}
+
+bool FileFilterProxyModel::isBusy() const noexcept {
+    return busy_;
+}
+
+bool FileFilterProxyModel::waitForIdle(int timeout_ms) {
+    QElapsedTimer timer;
+    timer.start();
+    while (busy_ && timer.elapsed() < timeout_ms) {
+        QCoreApplication::processEvents(QEventLoop::AllEvents, 10);
+        QThread::msleep(1);
     }
-    const QString left_text = left.data(FileTableModel::SortRole).toString();
-    const QString right_text = right.data(FileTableModel::SortRole).toString();
-    const int compared = QString::compare(left_text, right_text, Qt::CaseInsensitive);
-    if (compared != 0) {
-        return compared < 0;
+    QCoreApplication::processEvents(QEventLoop::AllEvents, 10);
+    return !busy_;
+}
+
+QModelIndex FileFilterProxyModel::index(int row, int column, const QModelIndex& parent) const {
+    if (parent.isValid() || row < 0 || column < 0 ||
+        row >= static_cast<int>(visibleRows_.size()) || column >= columnCount()) {
+        return {};
     }
-    return left_text < right_text;
+    return createIndex(row, column);
+}
+
+QModelIndex FileFilterProxyModel::parent(const QModelIndex& child) const {
+    Q_UNUSED(child);
+    return {};
+}
+
+int FileFilterProxyModel::rowCount(const QModelIndex& parent) const {
+    return parent.isValid() ? 0 : static_cast<int>(visibleRows_.size());
+}
+
+int FileFilterProxyModel::columnCount(const QModelIndex& parent) const {
+    if (parent.isValid()) {
+        return 0;
+    }
+    return sourceModel() != nullptr ? sourceModel()->columnCount() : 0;
+}
+
+QModelIndex FileFilterProxyModel::mapToSource(const QModelIndex& proxy_index) const {
+    if (!proxy_index.isValid() || sourceModel() == nullptr) {
+        return {};
+    }
+    const int row = proxy_index.row();
+    const int column = proxy_index.column();
+    if (row < 0 || row >= static_cast<int>(visibleRows_.size()) ||
+        column < 0 || column >= columnCount()) {
+        return {};
+    }
+    return sourceModel()->index(visibleRows_[static_cast<size_t>(row)], column);
+}
+
+QModelIndex FileFilterProxyModel::mapFromSource(const QModelIndex& source_index) const {
+    if (!source_index.isValid() || sourceModel() == nullptr ||
+        source_index.model() != sourceModel()) {
+        return {};
+    }
+    const int source_row = source_index.row();
+    if (source_row < 0 || source_row >= static_cast<int>(sourceToProxy_.size())) {
+        return {};
+    }
+    const int proxy_row = sourceToProxy_[static_cast<size_t>(source_row)];
+    if (proxy_row < 0) {
+        return {};
+    }
+    return index(proxy_row, source_index.column());
+}
+
+QVariant FileFilterProxyModel::data(const QModelIndex& proxy_index, int role) const {
+    const QModelIndex source_index = mapToSource(proxy_index);
+    if (!source_index.isValid()) {
+        return {};
+    }
+    return sourceModel()->data(source_index, role);
+}
+
+QVariant FileFilterProxyModel::headerData(int section, Qt::Orientation orientation, int role) const {
+    if (sourceModel() == nullptr) {
+        return {};
+    }
+    return sourceModel()->headerData(section, orientation, role);
 }

@@ -164,6 +164,27 @@ TEST_CASE(task_direct_scan_and_accessors) {
     CHECK_EQ(task.warningAt(0, warning), FS_ERR_INDEX_OUT_OF_RANGE);
 }
 
+TEST_CASE(task_batches_wide_directory_queue) {
+    testfs::TempDirectory directory(L"wide_batch");
+    constexpr int kChildCount = ScanTask::kChildBatchSize + 17;
+    for (int i = 0; i < kChildCount; ++i) {
+        wchar_t name[32] = {};
+        swprintf_s(name, L"dir_%03d", i);
+        const std::wstring child = join(directory.path(), name);
+        testfs::writeFile(join(child, L"item.dat"), 8);
+    }
+
+    ScanTask task(directory.path(), 4, 1);
+    CHECK_EQ(task.start(), FS_OK);
+    CHECK_EQ(task.wait(10000), FS_OK);
+    CHECK_EQ(task.status(), FS_STATUS_COMPLETED);
+    const FS_Summary summary = task.summary();
+    CHECK_EQ(summary.files_scanned, static_cast<uint64_t>(kChildCount));
+    CHECK_EQ(summary.directories_scanned, static_cast<uint64_t>(kChildCount + 1));
+    CHECK_EQ(task.fileCount(), static_cast<uint64_t>(kChildCount));
+    CHECK_EQ(task.warningCount(), 0u);
+}
+
 int main() {
     return test::runAll("FolderScanner white-box tests");
 }

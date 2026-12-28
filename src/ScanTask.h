@@ -33,6 +33,7 @@ public:
     static constexpr uint32_t kDefaultProgressIntervalMs = 33;
     static constexpr size_t kMaxWarningDetails = 200;
     static constexpr uint64_t kElapsedUnset = UINT64_MAX;
+    static constexpr size_t kChildBatchSize = 64;
 
     /*
      * 结果记录只保存路径在线程 arena 中的偏移与长度，
@@ -109,9 +110,9 @@ private:
         uint32_t index = 0;
     };
 
+    // 入队只保存扩展路径，展示路径在线程内按需还原，减少队列内存。
     struct DirectoryJob {
-        std::wstring extended;  // 供 Win32 枚举使用
-        std::wstring display;   // 供结果与告警展示使用
+        std::wstring extended;
     };
 
     struct ProgressTotals {
@@ -129,10 +130,11 @@ private:
     void workerMain(size_t worker_index) noexcept;
     void scanDirectory(const DirectoryJob& directory,
                        size_t worker_index,
-                       WorkerResults& results);
+                       WorkerResults& results,
+                       std::vector<DirectoryJob>& child_batch);
     void progressLoop() noexcept;
 
-    void enqueueDirectory(DirectoryJob directory);
+    void enqueueDirectories(std::vector<DirectoryJob>& batch);
     void flushWorkerProgress(size_t worker_index, WorkerResults& results);
     void recordWarning(const std::wstring& directory, DWORD error) noexcept;
     void failFatal(std::wstring message) noexcept;

@@ -100,6 +100,19 @@ private:
         uint64_t size = 0;
     };
 
+    enum class ConsoleMode {
+        None,
+        Live,
+        Final
+    };
+
+    struct LiveConsoleRecord {
+        bool is_file = true;
+        quint64 line_number = 0;
+        quint64 size = 0;
+        QString text;
+    };
+
     void buildUi();
     void applyTheme();
     void applyNativeWindowStyle();
@@ -128,6 +141,11 @@ private:
     QString defaultFooterDetail() const;
     void drainProcessLog(int maxLines);
     void rebuildConsoleFromResults();
+    int consoleTotalLines() const;
+    int consolePageCount() const;
+    void renderConsolePage(bool scrollToBottom);
+    void updateConsolePager(int pageCount, int totalLines);
+    void clearConsoleState();
 
     std::unique_ptr<folder_scanner::Scanner> scanner_;
     bool scan_active_ = false;
@@ -144,6 +162,10 @@ private:
     std::atomic<bool> capture_log_{false};
     quint64 console_line_number_ = 0;
     std::deque<QString> pending_notice_lines_;
+    ConsoleMode console_mode_ = ConsoleMode::None;
+    std::deque<LiveConsoleRecord> live_console_records_;
+    size_t live_dropped_prefix_ = 0;
+    int console_page_ = 0;
 
     QLineEdit* path_edit_ = nullptr;
     QPushButton* browse_button_ = nullptr;
@@ -159,6 +181,10 @@ private:
     QLabel* current_size_badge_ = nullptr;
     QPushButton* toggle_log_button_ = nullptr;
     QPlainTextEdit* process_console_ = nullptr;
+    QWidget* console_pager_ = nullptr;
+    QPushButton* prev_page_button_ = nullptr;
+    QPushButton* next_page_button_ = nullptr;
+    QLabel* console_page_label_ = nullptr;
     QTimer* log_flush_timer_ = nullptr;
     QTimer* filter_timer_ = nullptr;
     QProgressBar* scan_bar_ = nullptr;

@@ -37,6 +37,7 @@
 #include <QSaveFile>
 #include <QScrollBar>
 #include <QShowEvent>
+#include <QSizePolicy>
 #include <QStackedWidget>
 #include <QStandardPaths>
 #include <QStringList>
@@ -56,12 +57,13 @@
 namespace {
 
 constexpr int kFooterDetailWidth = 560;
+constexpr int kConsoleMinHeight = 110;
 constexpr int kConsoleHeight = 168;
 constexpr int kLogFlushIntervalMs = 80;
 constexpr int kLogFlushLines = 120;
 constexpr size_t kMaxPendingLogEntries = 2048;
 constexpr int kMaxConsoleFileLines = 30000;
-constexpr int kMaxConsoleBlocks = 30700;
+constexpr int kConsolePageLines = 120;
 
 void setTextIfChanged(QLabel* label, const QString& text) {
     if (label != nullptr && label->text() != text) {
@@ -127,6 +129,12 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent) {
 
     buildUi();
     applyTheme();
+
+    // 大数据量排序/筛选在后台完成，结束后再刷新计数与状态。
+    connect(filter_proxy_, &FileFilterProxyModel::rebuildStarted,
+            this, &MainWindow::updateResultCount);
+    connect(filter_proxy_, &FileFilterProxyModel::rebuildFinished,
+            this, &MainWindow::updateResultCount);
 
     connect(this, &MainWindow::progressReceived,
             this, &MainWindow::handleProgress, Qt::QueuedConnection);
@@ -458,15 +466,53 @@ QWidget* MainWindow::buildCurrentFileCard() {
     process_console_->setObjectName(QStringLiteral("processConsole"));
     process_console_->setReadOnly(true);
     process_console_->setUndoRedoEnabled(false);
-    process_console_->setMaximumBlockCount(kMaxConsoleBlocks);
     process_console_->setLineWrapMode(QPlainTextEdit::NoWrap);
     process_console_->setHorizontalScrollBarPolicy(Qt::ScrollBarAsNeeded);
-    process_console_->setFixedHeight(kConsoleHeight);
+    process_console_->setMinimumHeight(kConsoleMinHeight);
+    process_console_->setMaximumHeight(kConsoleHeight);
+    process_console_->setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Expanding);
     process_console_->setPlaceholderText(QStringLiteral("扫描文件记录"));
     process_console_->setFocusPolicy(Qt::ClickFocus);
     QFont mono_font = QFontDatabase::systemFont(QFontDatabase::FixedFont);
     mono_font.setPointSize(9);
     process_console_->setFont(mono_font);
+
+    console_pager_ = new QWidget(card);
+    console_pager_->setObjectName(QStringLiteral("consolePager"));
+    auto* pager_layout = new QHBoxLayout(console_pager_);
+    pager_layout->setContentsMargins(2, 0, 2, 0);
+    pager_layout->setSpacing(8);
+    prev_page_button_ = new QPushButton(QStringLiteral("上一页"), console_pager_);
+    prev_page_button_->setObjectName(QStringLiteral("pagerButton"));
+    prev_page_button_->setFocusPolicy(Qt::NoFocus);
+    prev_page_button_->setCursor(Qt::PointingHandCursor);
+    prev_page_button_->setFixedWidth(58);
+    next_page_button_ = new QPushButton(QStringLiteral("下一页"), console_pager_);
+    next_page_button_->setObjectName(QStringLiteral("pagerButton"));
+    next_page_button_->setFocusPolicy(Qt::NoFocus);
+    next_page_button_->setCursor(Qt::PointingHandCursor);
+    next_page_button_->setFixedWidth(58);
+    console_page_label_ = new QLabel(QStringLiteral("第 1 / 1 页"), console_pager_);
+    console_page_label_->setObjectName(QStringLiteral("pagerLabel"));
+    console_page_label_->setAlignment(Qt::AlignCenter);
+    console_page_label_->setMinimumWidth(190);
+    pager_layout->addStretch(1);
+    pager_layout->addWidget(prev_page_button_);
+    pager_layout->addWidget(console_page_label_);
+    pager_layout->addWidget(next_page_button_);
+    console_pager_->setVisible(false);
+    connect(prev_page_button_, &QPushButton::clicked, this, [this]() {
+        if (console_page_ > 0) {
+            --console_page_;
+            renderConsolePage(false);
+        }
+    });
+    connect(next_page_button_, &QPushButton::clicked, this, [this]() {
+        if (console_page_ + 1 < consolePageCount()) {
+            ++console_page_;
+            renderConsolePage(true);
+        }
+    });
 
     log_flush_timer_ = new QTimer(this);
     log_flush_timer_->setInterval(kLogFlushIntervalMs);
@@ -476,6 +522,9 @@ QWidget* MainWindow::buildCurrentFileCard() {
     layout->addWidget(current_path_label_);
     layout->addWidget(scan_bar_);
     layout->addWidget(process_console_);
+    layout->addWidget(console_pager_);
+    // 高度随展开/收起变化，避免窗口固定大小时控制台与页码条重叠。
+    card->setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Fixed);
     return card;
 }
 
@@ -800,6 +849,31 @@ QPlainTextEdit#processConsole {
     padding: 8px 10px;
     selection-background-color: #334155;
     selection-color: #F8FAFC;
+}
+QWidget#consolePager {
+    background: transparent;
+}
+QPushButton#pagerButton {
+    min-height: 24px;
+    padding: 0 8px;
+    background: #FFFFFF;
+    border: 1px solid #D7DFEA;
+    color: #334155;
+    font-size: 12px;
+    font-weight: 500;
+}
+QPushButton#pagerButton:hover {
+    background: #F8FAFC;
+    border-color: #B9C6D8;
+}
+QPushButton#pagerButton:disabled {
+    color: #94A3B8;
+    background: #F8FAFC;
+    border-color: #E5EAF2;
+}
+QLabel#pagerLabel {
+    font-size: 12px;
+    color: #64748B;
 }
 QStackedWidget#resultStack, QWidget#emptyPage {
     background: transparent;
@@ -1157,9 +1231,10 @@ void MainWindow::startScan() {
     pending_notice_lines_.clear();
     filter_timer_->stop();
     has_final_results_ = false;
-    console_line_number_ = 0;
-    process_console_->clear();
+    clearConsoleState();
     prepareScanUi();
+    capture_log_.store(console_expanded_, std::memory_order_relaxed);
+    console_mode_ = console_expanded_ ? ConsoleMode::Live : ConsoleMode::None;
 
     const quint64 generation = ++scan_generation_;
 
@@ -1202,8 +1277,6 @@ void MainWindow::startScan() {
     });
 
     std::wstring error;
-    // 控制台收起时不采集逐文件日志；结束后展开会按结果表重建。
-    capture_log_.store(console_expanded_, std::memory_order_relaxed);
     const int result = raw_scanner->start(&error);
     if (result != FS_OK) {
         const QString message = QString::fromStdWString(
@@ -1234,70 +1307,189 @@ void MainWindow::toggleProcessLog() {
                                                  : QStringLiteral("展开过程 ▾"));
     if (console_expanded_) {
         if (has_final_results_) {
-            // 已扫描结束：按结果表重建完整过程记录。
+            // 已扫描结束：按结果表按需分页渲染。
             rebuildConsoleFromResults();
         } else {
             // 扫描中：开始采集实时文件记录。
             capture_log_.store(scan_active_ && !cancel_requested_, std::memory_order_relaxed);
+            console_mode_ = ConsoleMode::Live;
+            console_page_ = std::max(0, consolePageCount() - 1);
+            renderConsolePage(true);
             drainProcessLog(kLogFlushLines);
         }
     } else {
         capture_log_.store(false, std::memory_order_relaxed);
+        if (console_pager_ != nullptr) {
+            console_pager_->setVisible(false);
+        }
     }
 }
 
 void MainWindow::flushProcessLog() {
-    if (has_final_results_) {
+    if (has_final_results_ || !console_expanded_) {
         return;
     }
     drainProcessLog(kLogFlushLines);
 }
 
+void MainWindow::clearConsoleState() {
+    console_mode_ = ConsoleMode::None;
+    live_console_records_.clear();
+    live_dropped_prefix_ = 0;
+    console_page_ = 0;
+    console_line_number_ = 0;
+    if (process_console_ != nullptr) {
+        process_console_->clear();
+    }
+    if (console_pager_ != nullptr) {
+        console_pager_->setVisible(false);
+    }
+}
+
+int MainWindow::consoleTotalLines() const {
+    if (console_mode_ == ConsoleMode::Final) {
+        if (file_model_ == nullptr) {
+            return 0;
+        }
+        const int total = file_model_->totalCount();
+        const int shown = std::min(total, kMaxConsoleFileLines);
+        int lines = shown + (total > shown ? 1 : 0);
+        if (!pending_notice_lines_.empty()) {
+            lines += 1 + static_cast<int>(pending_notice_lines_.size());
+        }
+        return lines;
+    }
+    if (console_mode_ == ConsoleMode::Live) {
+        return static_cast<int>(live_console_records_.size() +
+                                (live_dropped_prefix_ > 0 ? 1 : 0));
+    }
+    return 0;
+}
+
+int MainWindow::consolePageCount() const {
+    const int total = consoleTotalLines();
+    return total <= 0 ? 1 : (total + kConsolePageLines - 1) / kConsolePageLines;
+}
+
+void MainWindow::updateConsolePager(int page_count, int total_lines) {
+    if (console_page_label_ == nullptr || console_pager_ == nullptr) {
+        return;
+    }
+    const int pages = std::max(1, page_count);
+    console_page_label_->setText(QStringLiteral("第 %1 / %2 页 · 共 %3 条")
+                                     .arg(console_page_ + 1)
+                                     .arg(pages)
+                                     .arg(UiFormat::count(static_cast<quint64>(total_lines))));
+    if (prev_page_button_ != nullptr) {
+        prev_page_button_->setEnabled(console_page_ > 0);
+    }
+    if (next_page_button_ != nullptr) {
+        next_page_button_->setEnabled(console_page_ + 1 < pages);
+    }
+    console_pager_->setVisible(console_expanded_ && total_lines > 0);
+}
+
+void MainWindow::renderConsolePage(bool scroll_to_bottom) {
+    if (process_console_ == nullptr) {
+        return;
+    }
+    const int total = consoleTotalLines();
+    const int pages = consolePageCount();
+    console_page_ = std::clamp(console_page_, 0, pages - 1);
+    const int start = console_page_ * kConsolePageLines;
+    const int end = std::min(total, start + kConsolePageLines);
+    QStringList lines;
+    lines.reserve(kConsolePageLines);
+
+    if (console_mode_ == ConsoleMode::Final && file_model_ != nullptr) {
+        const int file_total = file_model_->totalCount();
+        const int shown = std::min(file_total, kMaxConsoleFileLines);
+        const int overflow_lines = file_total > shown ? 1 : 0;
+        const int blank_lines = pending_notice_lines_.empty() ? 0 : 1;
+        const int notice_start = shown + overflow_lines + blank_lines;
+        for (int index = start; index < end; ++index) {
+            if (index < shown) {
+                lines << QStringLiteral("%1  %2  %3")
+                             .arg(index + 1, 6)
+                             .arg(UiFormat::bytes(file_model_->sizeAt(index)).rightJustified(10))
+                             .arg(file_model_->pathAt(index));
+            } else if (overflow_lines != 0 && index == shown) {
+                lines << QStringLiteral("… 其余 %1 条见扫描结果表")
+                             .arg(UiFormat::count(file_total - shown));
+            } else if (blank_lines != 0 && index == shown + overflow_lines) {
+                lines << QString();
+            } else {
+                const int notice_index = index - notice_start;
+                if (notice_index >= 0 &&
+                    notice_index < static_cast<int>(pending_notice_lines_.size())) {
+                    lines << pending_notice_lines_[static_cast<size_t>(notice_index)];
+                }
+            }
+        }
+    } else if (console_mode_ == ConsoleMode::Live) {
+        const bool has_prefix = live_dropped_prefix_ > 0;
+        for (int index = start; index < end; ++index) {
+            if (has_prefix && index == 0) {
+                lines << QStringLiteral("… 已省略前 %1 条 …")
+                             .arg(UiFormat::count(static_cast<quint64>(live_dropped_prefix_)));
+                continue;
+            }
+            const size_t record_index = static_cast<size_t>(index - (has_prefix ? 1 : 0));
+            if (record_index >= live_console_records_.size()) {
+                break;
+            }
+            const LiveConsoleRecord& record = live_console_records_[record_index];
+            if (record.is_file) {
+                lines << QStringLiteral("%1  %2  %3")
+                             .arg(record.line_number, 6)
+                             .arg(UiFormat::bytes(record.size).rightJustified(10))
+                             .arg(record.text);
+            } else {
+                lines << record.text;
+            }
+        }
+    }
+
+    process_console_->setPlainText(lines.join(QLatin1Char('\n')));
+    QScrollBar* scroll_bar = process_console_->verticalScrollBar();
+    if (scroll_bar != nullptr) {
+        scroll_bar->setValue(scroll_to_bottom ? scroll_bar->maximum() : 0);
+    }
+    if (scroll_to_bottom) {
+        // 首次展开时布局还没完成，等一帧后再把滚动条拉到底。
+        QTimer::singleShot(0, process_console_, [this]() {
+            if (process_console_ == nullptr) {
+                return;
+            }
+            QScrollBar* bar = process_console_->verticalScrollBar();
+            if (bar != nullptr) {
+                bar->setValue(bar->maximum());
+            }
+        });
+    }
+    updateConsolePager(pages, total);
+}
+
 void MainWindow::rebuildConsoleFromResults() {
-    /* 文件行在前，跳过项与权限说明在后；
-     * 超过 30000 条时明确提示其余内容见结果表。 */
+    // 末尾页包含跳过项与权限汇总；只在切换页码时格式化当前页。
     if (process_console_ == nullptr || file_model_ == nullptr) {
         return;
     }
-    const int total = file_model_->totalCount();
-    const int shown = std::min(total, kMaxConsoleFileLines);
-    QStringList lines;
-    lines.reserve(shown + static_cast<int>(pending_notice_lines_.size()) + 4);
-    console_line_number_ = 0;
-    for (int row = 0; row < shown; ++row) {
-        const QString path = file_model_->pathAt(row);
-        if (path.isEmpty()) {
-            continue;
-        }
-        ++console_line_number_;
-        lines << QStringLiteral("%1  %2  %3")
-                     .arg(console_line_number_, 6)
-                     .arg(UiFormat::bytes(file_model_->sizeAt(row)).rightJustified(10))
-                     .arg(path);
-    }
-    if (total > shown) {
-        lines << QStringLiteral("… 其余 %1 条见扫描结果表")
-                     .arg(UiFormat::count(total - shown));
-    }
-    if (!pending_notice_lines_.empty()) {
-        lines << QString();
-        for (const QString& notice : pending_notice_lines_) {
-            lines << notice;
-        }
-    }
+    console_mode_ = ConsoleMode::Final;
+    live_console_records_.clear();
+    live_dropped_prefix_ = 0;
     {
         std::lock_guard<std::mutex> lock(log_mutex_);
         pending_log_.clear();
         dropped_log_count_ = 0;
     }
-    process_console_->setMaximumBlockCount(kMaxConsoleBlocks);
-    process_console_->setPlainText(lines.join(QLatin1Char('\n')));
-    QScrollBar* scroll_bar = process_console_->verticalScrollBar();
-    scroll_bar->setValue(scroll_bar->maximum());
+    console_page_ = std::max(0, consolePageCount() - 1);
+    renderConsolePage(true);
 }
 
 void MainWindow::drainProcessLog(int max_lines) {
-    if (process_console_ == nullptr || max_lines <= 0) {
+    if (process_console_ == nullptr || max_lines <= 0 ||
+        console_mode_ != ConsoleMode::Live) {
         return;
     }
 
@@ -1313,29 +1505,37 @@ void MainWindow::drainProcessLog(int max_lines) {
             pending_log_.pop_front();
         }
     }
-    QStringList lines;
-    lines.reserve(static_cast<int>(batch.size()) + 1);
-    if (!batch.empty() || omitted > 0) {
-        if (omitted > 0) {
-            lines << QStringLiteral("… 省略 %1 条 …").arg(UiFormat::count(omitted));
-        }
-        for (const PendingLogEntry& entry : batch) {
-            ++console_line_number_;
-            lines << QStringLiteral("%1  %2  %3")
-                         .arg(console_line_number_, 6)
-                         .arg(UiFormat::bytes(entry.size).rightJustified(10))
-                         .arg(QString::fromStdWString(entry.path));
-        }
-    }
-    if (lines.isEmpty()) {
+    if (batch.empty() && omitted == 0) {
         return;
     }
 
-    QScrollBar* scroll_bar = process_console_->verticalScrollBar();
-    const bool stick_to_bottom = scroll_bar->value() >= scroll_bar->maximum() - 4;
-    process_console_->appendPlainText(lines.join(QLatin1Char('\n')));
-    if (stick_to_bottom) {
-        scroll_bar->setValue(scroll_bar->maximum());
+    const int pages_before = consolePageCount();
+    const bool follow_tail = console_page_ >= pages_before - 1;
+    if (omitted > 0) {
+        live_console_records_.push_back(LiveConsoleRecord{
+            false, 0, 0, QStringLiteral("… 省略 %1 条 …").arg(UiFormat::count(omitted))});
+    }
+    for (const PendingLogEntry& entry : batch) {
+        ++console_line_number_;
+        live_console_records_.push_back(LiveConsoleRecord{
+            true, console_line_number_, entry.size, QString::fromStdWString(entry.path)});
+    }
+
+    bool trimmed = false;
+    while (live_console_records_.size() > static_cast<size_t>(kMaxConsoleFileLines)) {
+        live_console_records_.pop_front();
+        ++live_dropped_prefix_;
+        trimmed = true;
+    }
+
+    const int pages_after = consolePageCount();
+    if (follow_tail) {
+        console_page_ = std::max(0, pages_after - 1);
+        renderConsolePage(true);
+    } else if (trimmed) {
+        renderConsolePage(false);
+    } else {
+        updateConsolePager(pages_after, consoleTotalLines());
     }
 }
 
@@ -1512,6 +1712,12 @@ void MainWindow::updateResultCount() {
         return;
     }
     const int total = file_model_->totalCount();
+    if (filter_proxy_->isBusy()) {
+        result_count_label_->setText(total > 0
+                                         ? QStringLiteral("正在整理 %1 个文件…").arg(UiFormat::count(total))
+                                         : QStringLiteral("正在整理结果…"));
+        return;
+    }
     const int shown = filter_proxy_->rowCount();
     if (total == 0) {
         result_count_label_->setText(QStringLiteral("共 0 个文件"));

@@ -9,7 +9,7 @@ $ErrorActionPreference = "Stop"
 $root = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
 $BuildDir = (Resolve-Path $BuildDir).Path
 $binDir = Join-Path $BuildDir "bin"
-$version = "1.0.4"
+$version = "1.1.0"
 
 $required = @("FolderScannerUi.exe", "FolderScanner.dll")
 foreach ($name in $required) {

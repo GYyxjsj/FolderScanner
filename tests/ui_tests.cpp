@@ -11,6 +11,7 @@
 #include <QScrollBar>
 #include <QTableView>
 #include <QTest>
+#include <algorithm>
 
 #include <windows.h>
 
@@ -139,6 +140,58 @@ TEST_CASE(filter_and_sort_roles) {
     tie_proxy.sort(FileTableModel::NameColumn, Qt::AscendingOrder);
     CHECK(tie_proxy.data(tie_proxy.index(0, FileTableModel::DirectoryColumn)).toString() ==
           QStringLiteral("C:\\a"));
+}
+
+TEST_CASE(large_dataset_sort_and_filter_async) {
+    const int row_count = FileFilterProxyModel::kAsyncThreshold + 100;
+    std::vector<folder_scanner::FileEntry> entries;
+    entries.reserve(static_cast<size_t>(row_count));
+    uint64_t max_size = 0;
+    for (int i = 0; i < row_count; ++i) {
+        const QString path = QStringLiteral("C:\\data\\Dir%1\\file_%2.txt")
+                                 .arg(i % 97, 2, 10, QLatin1Char('0'))
+                                 .arg(i, 4, 10, QLatin1Char('0'));
+        const std::wstring wide_path = path.toStdWString();
+        const uint64_t size = static_cast<uint64_t>(i) * 7 + 1;
+        max_size = std::max(max_size, size);
+        entries.push_back(makeEntry(wide_path.c_str(), size));
+    }
+
+    FileTableModel model;
+    model.setEntries(std::move(entries));
+    FileFilterProxyModel proxy;
+    proxy.setSourceModel(&model);
+    CHECK(proxy.waitForIdle(5000));
+    CHECK_EQ(proxy.rowCount(), row_count);
+
+    proxy.sort(FileTableModel::SizeColumn, Qt::DescendingOrder);
+    CHECK(proxy.isBusy());
+    CHECK(proxy.waitForIdle(5000));
+    CHECK(!proxy.isBusy());
+    CHECK_EQ(proxy.rowCount(), row_count);
+    CHECK(proxy.data(proxy.index(0, FileTableModel::SizeColumn)).toString() ==
+          UiFormat::bytes(max_size));
+
+    proxy.setFilterText(QStringLiteral("file_3000.txt"));
+    CHECK(proxy.isBusy());
+    CHECK(proxy.waitForIdle(5000));
+    CHECK_EQ(proxy.rowCount(), 1);
+    const QModelIndex proxy_index = proxy.index(0, FileTableModel::NameColumn);
+    CHECK(proxy.data(proxy_index).toString() == QStringLiteral("file_3000.txt"));
+    const QModelIndex source_index = proxy.mapToSource(proxy_index);
+    CHECK(source_index.isValid());
+    CHECK_EQ(source_index.row(), 3000);
+    const QModelIndex round_trip = proxy.mapFromSource(source_index);
+    CHECK(round_trip.isValid());
+    CHECK_EQ(round_trip.row(), 0);
+
+    // 连续输入时旧任务应被取消，最终只保留最后一次筛选结果。
+    proxy.setFilterText(QStringLiteral("Dir5"));
+    proxy.setFilterText(QStringLiteral("file_0007.txt"));
+    CHECK(proxy.waitForIdle(5000));
+    CHECK_EQ(proxy.rowCount(), 1);
+    CHECK(proxy.data(proxy.index(0, FileTableModel::NameColumn)).toString() ==
+          QStringLiteral("file_0007.txt"));
 }
 
 TEST_CASE(elevation_helpers_are_safe) {

@@ -59,18 +59,6 @@ std::wstring isDirectoryMessage(const std::wstring& path, DWORD error) {
     return L"无法访问根目录：" + path + L"（" + PathUtils::formatWin32Error(error) + L"）";
 }
 
-std::wstring appendChildPath(const std::wstring& directory, const wchar_t* name) {
-    const size_t name_length = wcslen(name);
-    std::wstring result;
-    result.reserve(directory.size() + 1 + name_length);
-    result.append(directory);
-    if (result.empty() || result.back() != L'\\') {
-        result.push_back(L'\\');
-    }
-    result.append(name, name_length);
-    return result;
-}
-
 uint32_t appendDisplayPath(std::vector<wchar_t>& arena,
                            const std::wstring& directory,
                            const wchar_t* name) {
@@ -184,6 +172,10 @@ int ScanTask::start() {
 
         worker_results_.clear();
         worker_results_.resize(thread_count_);
+        for (WorkerResults& bucket : worker_results_) {
+            bucket.records.reserve(1024);
+            bucket.arena.reserve(64 * 1024);
+        }
         worker_progress_.clear();
         worker_progress_.reserve(thread_count_);
         for (uint32_t i = 0; i < thread_count_; ++i) {
@@ -417,15 +409,29 @@ void ScanTask::failFatal(std::wstring message) noexcept {
     work_cv_.notify_all();
 }
 
-void ScanTask::enqueueDirectory(DirectoryJob directory) {
+void ScanTask::enqueueDirectories(std::vector<DirectoryJob>& batch) {
+    if (batch.empty()) {
+        return;
+    }
+    size_t added = 0;
     {
         std::lock_guard<std::mutex> lock(queue_mutex_);
         if (cancel_requested_.load(std::memory_order_relaxed)) {
+            batch.clear();
             return;
         }
-        pending_dirs_.push_back(std::move(directory));
+        added = batch.size();
+        for (DirectoryJob& job : batch) {
+            pending_dirs_.push_back(std::move(job));
+        }
+        batch.clear();
     }
-    work_cv_.notify_one();
+    // 一次入队一批目录时唤醒所有工作线程，单目录仍只唤醒一个。
+    if (added == 1) {
+        work_cv_.notify_one();
+    } else {
+        work_cv_.notify_all();
+    }
 }
 
 void ScanTask::flushWorkerProgress(size_t worker_index, WorkerResults& results) {
@@ -476,7 +482,9 @@ void ScanTask::recordWarning(const std::wstring& display_directory, DWORD error)
 
 void ScanTask::scanDirectory(const DirectoryJob& directory,
                              size_t worker_index,
-                             WorkerResults& results) {
+                             WorkerResults& results,
+                             std::vector<DirectoryJob>& child_batch) {
+    const std::wstring display_directory = PathUtils::toDisplayPath(directory.extended);
     std::wstring& pattern = results.find_pattern;
     pattern.assign(directory.extended);
     if (pattern.empty() || pattern.back() != L'\\') {
@@ -503,7 +511,7 @@ void ScanTask::scanDirectory(const DirectoryJob& directory,
         if (error == ERROR_FILE_NOT_FOUND || error == ERROR_NO_MORE_FILES) {
             ++results.pending_directories;  // 空子目录
         } else {
-            recordWarning(directory.display, error);
+            recordWarning(display_directory, error);
         }
         return;
     }
@@ -517,6 +525,8 @@ void ScanTask::scanDirectory(const DirectoryJob& directory,
         }
     } closer{handle};
 
+    const FS_FileCallback on_file = callbacks_.on_file;
+    void* const callback_user_data = callbacks_.user_data;
     bool cancelled = false;
     for (;;) {
         if (cancel_requested_.load(std::memory_order_relaxed)) {
@@ -530,10 +540,10 @@ void ScanTask::scanDirectory(const DirectoryJob& directory,
                 if ((data.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
                     ++results.pending_skipped;
                 } else {
-                    DirectoryJob child;
-                    child.extended = PathUtils::joinExtended(directory.extended, name);
-                    child.display = appendChildPath(directory.display, name);
-                    enqueueDirectory(std::move(child));
+                    child_batch.push_back(DirectoryJob{PathUtils::joinExtended(directory.extended, name)});
+                    if (child_batch.size() >= kChildBatchSize) {
+                        enqueueDirectories(child_batch);
+                    }
                 }
             } else {
                 const uint64_t size =
@@ -541,7 +551,7 @@ void ScanTask::scanDirectory(const DirectoryJob& directory,
                 FileRecord record;
                 record.path_offset = results.arena.size();
                 // 每条路径只写入线程私有 arena 一次，避免逐文件分配内存。
-                record.path_length = appendDisplayPath(results.arena, directory.display, name);
+                record.path_length = appendDisplayPath(results.arena, display_directory, name);
                 record.size = size;
                 record.last_write_time =
                     (static_cast<uint64_t>(data.ftLastWriteTime.dwHighDateTime) << 32) |
@@ -554,11 +564,11 @@ void ScanTask::scanDirectory(const DirectoryJob& directory,
                 results.has_current = true;
                 ++results.pending_files;
                 results.pending_bytes += size;
-                if (callbacks_.on_file != nullptr) {
+                if (on_file != nullptr) {
                     try {
-                        callbacks_.on_file(results.arena.data() + record.path_offset,
-                                           size,
-                                           callbacks_.user_data);
+                        on_file(results.arena.data() + record.path_offset,
+                                size,
+                                callback_user_data);
                     } catch (...) {
                         // 回调异常不外传，避免影响扫描线程。
                     }
@@ -573,13 +583,18 @@ void ScanTask::scanDirectory(const DirectoryJob& directory,
             const DWORD next_error = GetLastError();
             if (next_error != ERROR_NO_MORE_FILES &&
                 !cancel_requested_.load(std::memory_order_relaxed)) {
-                recordWarning(directory.display, next_error);
+                recordWarning(display_directory, next_error);
             }
             break;
         }
     }
 
-    if (!cancelled) {
+    if (cancelled) {
+        child_batch.clear();
+    } else {
+        if (!child_batch.empty()) {
+            enqueueDirectories(child_batch);
+        }
         ++results.pending_directories;
     }
 }
@@ -587,6 +602,8 @@ void ScanTask::scanDirectory(const DirectoryJob& directory,
 void ScanTask::workerMain(size_t worker_index) noexcept {
     try {
         WorkerResults& local_results = worker_results_[worker_index];
+        std::vector<DirectoryJob> child_batch;
+        child_batch.reserve(kChildBatchSize);
         for (;;) {
             DirectoryJob directory;
             {
@@ -603,7 +620,7 @@ void ScanTask::workerMain(size_t worker_index) noexcept {
                 ++active_dirs_;
             }
 
-            scanDirectory(directory, worker_index, local_results);
+            scanDirectory(directory, worker_index, local_results, child_batch);
             // 扫完目录即提交剩余进度，取消时也能保留已统计数量。
             flushWorkerProgress(worker_index, local_results);
 
@@ -766,7 +783,7 @@ void ScanTask::coordinatorMain() noexcept {
     try {
         {
             std::lock_guard<std::mutex> lock(queue_mutex_);
-            pending_dirs_.push_back(DirectoryJob{root_extended_, root_display_});
+            pending_dirs_.push_back(DirectoryJob{root_extended_});
         }
         if (callbacks_.on_progress != nullptr) {
             progress_thread_ = std::thread(&ScanTask::progressLoop, this);
